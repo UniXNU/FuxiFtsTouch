@@ -2,6 +2,7 @@
 // Pure-kernel driver for the Xiaomi 13 (fuxi, SM8550) ST FingerTip FTM5 SPI touch controller.
 // 16 KiB CPU page safe: all MMIO mappings and DMA buffers are PAGE_SIZE (>= 16 KiB) aligned.
 #include <IOKit/IOService.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -118,6 +119,8 @@ void ioDelayUs(void *, unsigned us) {
     do { __asm__ volatile("isb\n\tmrs %0, cntpct_el0" : "=r"(now)); } while (now - start < ticks);
 }
 
+fuxi_ttw_state_t gTtw;
+
 constexpr uint32_t kPullDown = 1, kPullUp = 3, kOutputEnable = 1u << 9, kOutHigh = 1u << 1;
 constexpr uint32_t pinCfg(unsigned func, unsigned ma, uint32_t pull) { return pull | (func & 15u) << 2 | ((ma / 2 - 1) & 7u) << 6; }
 
@@ -151,7 +154,7 @@ struct Session {
     uint32_t reads, drained, idleWakes, rearms, loggedEvents, keepalives;
     uint32_t bringUps, powerCycles, resumes, readErrors, emptyReads, smmuRemaps;
     bool powerOwned, irqArmed;
-    int crcStatus, infoRc;
+    int crcStatus, infoRc, errorStep, errorCode;
     uint64_t lastPublishAbs, keepaliveIntervalAbs;
     uint8_t ditherPhase;
 };
@@ -177,6 +180,44 @@ void fail(unsigned step, int code) {
     if (!native_touch_error) { native_touch_step = step; native_touch_error = code ? code : -1; }
 }
 
+// Read-only state in the registry: IOService plane, node FuxiFtsTouch. The numbers are updated in place, so a reader sees
+// current values even while the touch thread is blocked. README.md explains how to read them.
+enum StatusKey : unsigned {
+    kStStage, kStStep, kStError, kStErrorStep, kStLoopStep, kStLineHigh, kStIrqArmed, kStIrqs, kStOtherIrqs, kStReads, kStEvents,
+    kStEmptyReads, kStReadErrors, kStXferRetries, kStEnters, kStContacts, kStHidReports, kStDisplayOff, kStSuppressed, kStBringUps,
+    kStPowerCycles, kStResumes, kStRearms, kStChipErrors, kStLastChipError, kStSmmuGroup, kStSmmuRemaps, kStRpmhWait, kStCount
+};
+const char *const kStatusNames[] = {
+    "InitStage", "InitStep", "LastError", "LastErrorStep", "LoopStep", "InterruptLineHigh", "InterruptArmed", "Interrupts",
+    "OtherLineInterrupts", "FifoReads", "FifoEvents", "EmptyReads", "ReadErrors", "TransferRetries", "TouchDowns", "Contacts",
+    "HidReports", "DisplayOff", "SuppressedReports", "BringUps", "PowerCycles", "DisplayOnResets", "ChipRecoveries", "ChipErrors",
+    "LastChipError", "SmmuGroup", "SmmuGroupLost", "RpmhWait",
+};
+static_assert(sizeof kStatusNames / sizeof kStatusNames[0] == kStCount, "one name per number");
+IOService *gStatus;
+OSNumber *gStatusNumbers[kStCount];
+
+void statusNumber(StatusKey key, int64_t value) {
+    if (OSNumber *n = __atomic_load_n(&gStatusNumbers[key], __ATOMIC_ACQUIRE)) n->setValue(static_cast<unsigned long long>(value));
+}
+void statusText(const char *key, const char *text) {
+    if (gStatus) gStatus->setProperty(key, text);
+}
+void statusStart() {
+    IOService *platform = IOService::getPlatform();
+    IOService *node = platform ? new IOService : nullptr;
+    if (!node || !node->init()) { OSSafeReleaseNULL(node); return; }
+    node->setName("FuxiFtsTouch");
+    for (unsigned i = 0; i < kStCount; ++i) {
+        OSNumber *n = OSNumber::withNumber(0ULL, 64);
+        if (n && node->setProperty(kStatusNames[i], n)) __atomic_store_n(&gStatusNumbers[i], n, __ATOMIC_RELEASE);
+        else OSSafeReleaseNULL(n);
+    }
+    if (!node->attach(platform)) { node->release(); return; }   // the numbers keep their own references
+    gStatus = node;
+    statusText("State", "starting");
+}
+
 void rows(const Session &s) {
     const uint32_t *v = s.vals;
     snprintf(native_touch_rows[0], sizeof native_touch_rows[0],
@@ -196,11 +237,69 @@ void rows(const Session &s) {
         s.core.readies, s.rearms, native_touch_contacts, native_touch_last_x, native_touch_last_y, native_touch_hid_reports,
         native_touch_irq_stats[1], native_touch_irq_stats[2], s.lastRc);
 }
-void mark(const Session &s, unsigned step) { native_touch_step = step; rows(s); }
+void statusSync(const Session &s) {
+    statusNumber(kStStage, native_touch_stage_done);
+    statusNumber(kStStep, native_touch_step);
+    statusNumber(kStLineHigh, rd32(s.tlmmIrq.va, 4) & 1u);
+    statusNumber(kStIrqArmed, native_touch_irq_stats[0]);
+    statusNumber(kStReads, s.reads);
+    statusNumber(kStEvents, s.drained);
+    statusNumber(kStEmptyReads, s.emptyReads);
+    statusNumber(kStReadErrors, s.readErrors);
+    statusNumber(kStXferRetries, s.chip.xfer_retries);
+    statusNumber(kStEnters, s.core.enters);
+    statusNumber(kStContacts, native_touch_contacts);
+    statusNumber(kStHidReports, native_touch_hid_reports);
+    statusNumber(kStSuppressed, gTtw.suppressed_reports);
+    statusNumber(kStBringUps, s.bringUps);
+    statusNumber(kStPowerCycles, s.powerCycles);
+    statusNumber(kStResumes, s.resumes);
+    statusNumber(kStRearms, s.rearms);
+    statusNumber(kStChipErrors, s.core.errors);
+    statusNumber(kStLastChipError, s.core.last_error[0]);
+    statusNumber(kStSmmuGroup, s.smmuSlot);
+    statusNumber(kStSmmuRemaps, s.smmuRemaps);
+    statusNumber(kStRpmhWait, s.rpmhWait);
+}
+void mark(const Session &s, unsigned step) {
+    native_touch_step = step;
+    rows(s);
+    if (s.tlmmIrq.va) statusSync(s);
+}
+void loopStep(unsigned step) {
+    native_touch_loop_step = step;
+    statusNumber(kStLoopStep, step);
+}
+
+// Chip identity after a try, and for a failed one what the shared blocks hold before the next try sets them up again.
+void statusTry(Session &s, bool ok) {
+    char text[200];
+    snprintf(text, sizeof text, "id %02x%02x fw %04x svn %04x cfg %04x project %04x crc %d info %d", s.chip.id[0], s.chip.id[1],
+             s.chip.fw_version, s.chip.svn_revision, s.chip.config_version, s.chip.config_project, s.crcStatus, s.infoRc);
+    statusText("Chip", text);
+    if (!ok) {
+        s.errorStep = static_cast<int>(native_touch_step);
+        s.errorCode = native_touch_error;
+        statusNumber(kStError, s.errorCode);
+        statusNumber(kStErrorStep, s.errorStep);
+        uint32_t smr = 0, s2cr = 0, fault = 0;
+        if (s.smmu.va && s.smmuSlot >= 0 && s.smmuSlot < 128) {
+            smr = rd32(s.smmu.va, 0x800u + 4u * static_cast<uint32_t>(s.smmuSlot));
+            s2cr = rd32(s.smmu.va, 0xc00u + 4u * static_cast<uint32_t>(s.smmuSlot));
+            fault = rd32(s.smmu.va, 0x48u);
+        }
+        snprintf(text, sizeof text, "step %d error %d vote %08x s4 %08x group %d smr %08x s2cr %08x gfsr %08x spi %d len %u irq %08x geni %08x event %02x%02x%02x",
+                 s.errorStep, s.errorCode, rd32(s.gccVote.va, FTB_GCC_VOTE_ENABLE & 0xfffu), rd32(s.gccS4.va, FTB_HALT_S4 & 0xfffu),
+                 s.smmuSlot, smr, s2cr, fault, s.lastRc, s.lastLen, s.xIrq, s.xGeni,
+                 s.chip.last_event[0], s.chip.last_event[1], s.chip.last_event[2]);
+        statusText("LastFailure", text);
+        printf("[fuxi-touch] failure: %s\n", text);
+    }
+    statusSync(s);
+}
 
 static void (*gTouchSink)(void *);
 static void *gTouchSinkContext;
-static fuxi_ttw_state_t gTtw;
 static IOSimpleLock *gTtwLock = nullptr;
 
 static uint64_t ttwNowNs() {
@@ -525,9 +624,14 @@ static volatile uint32_t gTouchIrqEvents;
 static uint32_t gDisplayOn;   // set when the display comes on after being off, taken by the touch thread
 static volatile uint32_t *gTouchPin;
 static void touchIrq(void *) {
-    if (!(gTouchPin[0xc / 4] & 1)) { native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return; }
+    if (!(gTouchPin[0xc / 4] & 1)) {
+        native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1;
+        statusNumber(kStOtherIrqs, native_touch_irq_stats[2]);
+        return;
+    }
     gTouchPin[0xc / 4] = 0;
     native_touch_irq_stats[1] = native_touch_irq_stats[1] + 1;
+    statusNumber(kStIrqs, native_touch_irq_stats[1]);
     __atomic_fetch_add(&gTouchIrqEvents, 1, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gTouchIrqEvents);
 }
@@ -561,13 +665,13 @@ static int recoverChip(Session &s, int level);
 static bool drain(Session &s) {
     for (unsigned round = 0; round < 8; ++round) {
         unsigned count = 0;
-        native_touch_loop_step = 2;
+        loopStep(2);
         if (fts_read_events(&s.chip, s.events, &count)) { ++s.readErrors; fail(11, FTS_ERR_BUS); return false; }
         ++s.reads;
         if (!count) { ++s.emptyReads; return true; }
         s.drained += count;
         native_touch_valid = native_touch_valid + 1;
-        native_touch_loop_step = 3;
+        loopStep(3);
         const uint32_t prevContacts = native_touch_contacts;
         if (fts_touch_apply_events(&s.core, s.events, count)) {
             fts_point pts[FTS_SLOTS];
@@ -677,13 +781,16 @@ static bool bringUp(Session &s, unsigned hz, bool cycleFirst) {
         native_touch_error = 0;
         native_touch_stage_done = 1;
         s.lastRc = 0;
-        if (s.powerOwned && !(attempt || cycleFirst ? powerCycle(s) : powerOn(s))) { report(s); continue; }
-        if (!enable(s)) { report(s); continue; }
-        native_touch_stage_done = 2;
-        if (native_touch_stage_req < 3) return true;
-        if (openBus(s, hz) && chipUp(s)) { report(s); return true; }
+        statusText("State", attempt || cycleFirst ? "retrying" : "starting");
+        bool ok = !s.powerOwned || (attempt || cycleFirst ? powerCycle(s) : powerOn(s));
+        ok = ok && enable(s);
+        if (ok) native_touch_stage_done = 2;
+        if (native_touch_stage_req >= 3) ok = ok && openBus(s, hz) && chipUp(s);
         report(s);
+        statusTry(s, ok);
+        if (ok) { statusText("State", "ready"); return true; }
     }
+    statusText("State", "down");
     return false;
 }
 
@@ -716,7 +823,8 @@ static void touchThread(void *, wait_result_t) {
     s->chip.bus = &s->bus;
     s->chip.tx = s->tx;
     s->chip.rx = s->rx;
-    if (!snapshot(*s)) { report(*s); return; }
+    statusStart();
+    if (!snapshot(*s)) { report(*s); statusText("State", "down"); return; }
     native_touch_stage_done = 1;
     if (stage < 2) { report(*s); return; }
     bool up = bringUp(*s, hz, false);
@@ -731,9 +839,11 @@ static void touchThread(void *, wait_result_t) {
     uint32_t seen = gTouchIrqEvents;
     unsigned tick = 0;
     for (;;) {
-        native_touch_loop_step = 1;
+        loopStep(1);
         if (__atomic_exchange_n(&gDisplayOn, 0u, __ATOMIC_ACQ_REL)) {
-            up = up ? resumeChip(*s) || bringUp(*s, hz, true) : bringUp(*s, hz, true);
+            const bool resumed = up && resumeChip(*s);
+            if (up && !resumed) statusTry(*s, false);
+            up = resumed || bringUp(*s, hz, true);
             continue;
         }
         if (!up) {
@@ -752,7 +862,7 @@ static void touchThread(void *, wait_result_t) {
             seen = gTouchIrqEvents;
             if (!lineLow(*s)) {
                 maybeKeepalive(*s);
-                if ((++tick & 63) == 0) rows(*s);
+                if ((++tick & 63) == 0) { rows(*s); statusSync(*s); }
                 continue;
             }
         } else {
@@ -760,10 +870,12 @@ static void touchThread(void *, wait_result_t) {
         }
         if (!drain(*s)) {
             report(*s);
+            statusTry(*s, false);
             up = bringUp(*s, hz, true);
             continue;
         }
         maybeKeepalive(*s);
+        statusSync(*s);
         if ((++tick & 15) == 0) rows(*s);
     }
 }
@@ -772,6 +884,7 @@ extern "C" void fuxi_touch_display_power(bool on) {
     const TtwLockState ttwState = ttwLock();
     const bool wasOff = gTtw.asleep != 0u;
     fuxi_ttw_on_display_power(&gTtw, on ? 1u : 0u, ttwNowNs(), native_touch_contacts);
+    statusNumber(kStDisplayOff, gTtw.asleep);
     ttwUnlock(ttwState);
     if (on && wasOff) {
         __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);

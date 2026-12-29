@@ -80,6 +80,13 @@ static inline uint64_t ftb_tlmm_intr_status(unsigned gpio) { return ftb_tlmm_ctl
 #define FTB_VRM_MODE_HPM         7u
 #define FTB_POWER_SETTLE_MS      3u
 
+// fts_chip_powercycle (fts.c): L12B and L6M off, reset low, L12B on, 1 ms, L6M on, 1 + 5 + 10 ms, reset high.
+#define FTB_CYCLE_VDD_ON_MS      1u
+#define FTB_CYCLE_AVDD_ON_MS     16u
+// Official transfer timeout (spi-msm-geni.c:1748): 100 times the transfer time rounded up to a millisecond, which is
+// 100 ms for every transfer up to FTS_XFER_MAX at 12 MHz. The engine is polled once per microsecond.
+#define FTB_SPI_TIMEOUT_POLLS    100000u
+
 struct ftb_rpmh_cmd { uint32_t addr, data; };
 static const struct ftb_rpmh_cmd ftb_power_on_cmds[] = {
     { FTB_VDD_RPMH_ADDR + FTB_VRM_REG_VOLTAGE, FTB_VDD_MV },

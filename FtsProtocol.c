@@ -179,6 +179,8 @@ int fts_set_scan(struct fts_chip *c, uint8_t mode, uint8_t settings) {
     return xfer(c, 3);
 }
 
+int fts_resume_sensing(struct fts_chip *c) {return fts_set_scan(c, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_ON);}
+
 int fts_start_sensing(struct fts_chip *c) {
     int r = fts_set_scan(c, FTS_SCAN_ACTIVE, FTS_SCAN_SENSE_OFF);
     if (r) return r;

@@ -17,6 +17,12 @@ struct fts_point {
     uint8_t type;
 };
 
+// What the driver does after an event, in rising order; a batch keeps the strongest.
+#define FTS_RECOVER_NONE 0
+#define FTS_RECOVER_MODE 1    // ready event: set the scan mode again (fts_controller_ready_event_handler)
+#define FTS_RECOVER_RESET 2   // watchdog: reset, then the scan mode (fts_error_event_handler)
+#define FTS_RECOVER_POWER 3   // ESD: power cycle, reset, then the scan mode
+
 struct fts_touch_core {
     int super_resolution;  // DT fts,support-super-resolution (fuxi 1)
     int x_max, y_max;      // DT fts,x-max / fts,y-max: coordinates are clamped to these
@@ -26,7 +32,7 @@ struct fts_touch_core {
     uint32_t enters, motions, leaves, hovers, invalid, status, user, errors, readies, unknown;
     uint8_t last_error[2];         // ev[1], ev[2] of the last error event
     uint8_t last_status[3];        // ev[1..3] of the last status event
-    int reset_needed;              // a watchdog or ESD error, or an unrequested ready event: the chip must be reset or re-armed
+    int reset_needed;              // FTS_RECOVER_*: a watchdog or ESD error, or an unrequested ready event
 };
 
 void fts_touch_init(struct fts_touch_core *t, int super_resolution, int x_max, int y_max);

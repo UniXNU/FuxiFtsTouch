@@ -85,6 +85,8 @@ extern "C" {
 #define FTS_SENSE_OFF_WAIT_MS 50        // WAIT_AFTER_SENSEOFF
 #define FTS_XFER_RETRIES 3              // I2C_RETRY (ftsIO.h): attempts for one transfer, also on SPI
 #define FTS_XFER_RETRY_WAIT_MS 2        // I2C_WAIT_BEFORE_RETRY
+#define FTS_INIT_RETRIES 3              // RETRY_INIT_BOOT (ftsTest.h): initialization retries, each after a power cycle
+#define FTS_RESUME_SETTLE_MS 12         // fts_resume_work: wait after the scan mode, before events are taken
 #define FTS_ID_RETRIES 3                // fts_init: chip id read three times, 10 ms apart, after a failed reset
 
 // ---- Buffers ----
@@ -148,6 +150,8 @@ int fts_read_crc(struct fts_chip *c, uint8_t *status);
 // Without a ready event it falls back as fts_init does: select 4-wire SPI in the ICR and read the chip id, so a chip
 // without firmware is told from a missing one (FTS_ERR_TIMEOUT with id 36 40, FTS_ERR_CHIP without).
 int fts_reset(struct fts_chip *c);
+// fts_mode_handler with the screen on: sense on.
+int fts_resume_sensing(struct fts_chip *c);
 int fts_set_scan(struct fts_chip *c, uint8_t mode, uint8_t settings);
 // fts_init_sensing with FTS_FOD_AREA_REPORT: sense off, wait 50 ms, sense on.
 int fts_start_sensing(struct fts_chip *c);

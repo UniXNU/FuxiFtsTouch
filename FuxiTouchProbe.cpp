@@ -60,6 +60,7 @@ constexpr uint64_t kMmioPageMask = kMmioPageSize - 1ULL;
 struct Region { OSSharedPtr<IOMemoryMap> keep; uintptr_t va = 0; };
 
 bool mapRegion(uint64_t phys, uint64_t length, Region &region) {
+    if (region.va) return true;
     const uint64_t alignedPhys = phys & ~kMmioPageMask;
     const uint64_t pageOff = phys & kMmioPageMask;
     const uint64_t alignedLen = (pageOff + length + kMmioPageMask) & ~kMmioPageMask;
@@ -128,6 +129,7 @@ constexpr unsigned kActiveTcs = 2;
 
 struct Session {
     Region gccLow, gccS4, gccHalt, gccVote, tlmmIrq, tlmmReset, tlmmSpi, wrapper, se, smmu, rsc;
+    QcomRscLayout rscLayout;
     IOBufferMemoryDescriptor *dmaMem;
     uint64_t dmaPhys;
     int smmuSlot, smmuBank, smmuErr;
@@ -147,6 +149,9 @@ struct Session {
     unsigned level, div;
     uint64_t actualHz;
     uint32_t reads, drained, idleWakes, rearms, loggedEvents, keepalives;
+    uint32_t bringUps, powerCycles, resumes, readErrors, emptyReads, smmuRemaps;
+    bool powerOwned, irqArmed;
+    int crcStatus, infoRc;
     uint64_t lastPublishAbs, keepaliveIntervalAbs;
     uint8_t ditherPhase;
 };
@@ -248,6 +253,14 @@ void publish(Session &s, unsigned count, const fts_point *p, bool dither = false
     if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
 }
 
+// release_all_touches: a reset or a lost chip must not leave a finger down.
+void releaseAll(Session &s) {
+    fts_touch_release_all(&s.core);
+    if (!native_touch_contacts) return;
+    native_touch_contacts = 0;
+    publish(s, 0, nullptr);
+}
+
 void maybeKeepalive(Session &s) {
     if (__atomic_load_n(&gTtw.asleep, __ATOMIC_ACQUIRE)) return;
     if (!native_touch_contacts || !s.keepaliveIntervalAbs) return;
@@ -340,31 +353,66 @@ int rpmhSend(Session &s, const QcomRscLayout &layout, const uint32_t *addresses,
     return 0;
 }
 
+// One regulator vote: on sends the rail's voltage, mode and enable commands, off clears its enable
+// (RPMH_REGULATOR_REG_ENABLE, qcom rpmh-regulator).
+int railVote(Session &s, uint32_t rail, bool on) {
+    const uint32_t base = rail == FTB_VDD_RPMH_ADDR ? (s.vddAddr ? s.vddAddr : FTB_VDD_RPMH_ADDR)
+                                                    : (s.avddAddr ? s.avddAddr : FTB_AVDD_RPMH_ADDR);
+    uint32_t addresses[4], values[4];
+    unsigned n = 0;
+    if (!on) {
+        addresses[0] = base + FTB_VRM_REG_ENABLE;
+        values[0] = 0;
+        n = 1;
+    } else {
+        for (const ftb_rpmh_cmd &cmd : ftb_power_on_cmds) {
+            if ((cmd.addr & ~0xffu) != rail || n == 4) continue;
+            addresses[n] = base + (cmd.addr & 0xffu);
+            values[n++] = cmd.data;
+        }
+    }
+    return rpmhSend(s, s.rscLayout, addresses, values, n);
+}
+
+bool mapRsc(Session &s) {
+    if (!mapRegion(kAppsRscDrv2, 0x10000, s.rsc)) { fail(20, -12); return false; }
+    s.rscLayout = qcom_rsc_layout(rd32(s.rsc.va, 0));
+    return true;
+}
+
+// fts_enable_reg and the wait before the GPIO setup in fts_probe.
 bool powerOn(Session &s) {
     mark(s, 20);
-    const uint32_t vdd = s.vddAddr ? s.vddAddr : FTB_VDD_RPMH_ADDR, avdd = s.avddAddr ? s.avddAddr : FTB_AVDD_RPMH_ADDR;
-    if (!mapRegion(kAppsRscDrv2, 0x10000, s.rsc)) { fail(20, -12); return false; }
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(s.rsc.va, 0));
-    constexpr unsigned kCmds = sizeof ftb_power_on_cmds / sizeof ftb_power_on_cmds[0];
-    for (unsigned first = 0; first < kCmds && !s.rpmhRc;) {
-        const uint32_t rail = ftb_power_on_cmds[first].addr & ~0xffu;
-        uint32_t addresses[4], values[4];
-        unsigned n = 0;
-        for (; first < kCmds && n < 4 && (ftb_power_on_cmds[first].addr & ~0xffu) == rail; ++first, ++n) {
-            const uint32_t base = rail == FTB_VDD_RPMH_ADDR ? vdd : rail == FTB_AVDD_RPMH_ADDR ? avdd : rail;
-            addresses[n] = base + (ftb_power_on_cmds[first].addr & 0xffu);
-            values[n] = ftb_power_on_cmds[first].data;
-        }
-        s.rpmhRc = rpmhSend(s, layout, addresses, values, n);
-    }
+    if (!mapRsc(s)) return false;
+    s.rpmhRc = railVote(s, FTB_VDD_RPMH_ADDR, true);
+    if (!s.rpmhRc) s.rpmhRc = railVote(s, FTB_AVDD_RPMH_ADDR, true);
     if (s.rpmhRc) { fail(21, s.rpmhRc); return false; }
     IOSleep(FTB_POWER_SETTLE_MS);
     return true;
 }
 
-bool enable(Session &s, bool power) {
+// fts_chip_powercycle. On fuxi the touch controller is the only consumer of L12B and L6M that is present
+// (fuxi dtbo fixups: goodix-berlin@5d and the secondary panel are the others).
+bool powerCycle(Session &s) {
+    mark(s, 22);
+    ++s.powerCycles;
+    if (!mapRsc(s)) return false;
+    int off = railVote(s, FTB_VDD_RPMH_ADDR, false);
+    off |= railVote(s, FTB_AVDD_RPMH_ADDR, false);
+    busReset(&s, 0);
+    s.rpmhRc = railVote(s, FTB_VDD_RPMH_ADDR, true);
+    IOSleep(FTB_CYCLE_VDD_ON_MS);
+    const int avdd = railVote(s, FTB_AVDD_RPMH_ADDR, true);
+    if (!s.rpmhRc) s.rpmhRc = avdd;
+    IOSleep(FTB_CYCLE_AVDD_ON_MS);
+    busReset(&s, 1);
+    if (off) printf("[fuxi-touch] power cycle: rail off vote failed %d\n", off);
+    if (s.rpmhRc) { fail(21, s.rpmhRc); return false; }
+    return true;
+}
+
+bool enable(Session &s) {
     mark(s, 2);
-    if (power && !powerOn(s)) return false;
     gccVoteOn(s.gccVote.va, FTB_GCC_GPLL0_ENABLE & 0xfffu, 1u);
     for (unsigned i = 0; i < 10000 && !(rd32(s.gccLow.va, FTB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
     s.vals[6] = rd32(s.gccLow.va, FTB_GCC_GPLL0_MODE);
@@ -409,10 +457,10 @@ bool enable(Session &s, bool power) {
 bool prepareDma(Session &s) {
     mark(s, 41);
     const uint64_t dmaMask = 0xfffffffff0ULL & ~kMmioPageMask;
-    s.dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+    if (!s.dmaMem) s.dmaMem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         2 * kDmaBytes, dmaMask);
-    if (!s.dmaMem || s.dmaMem->prepare() != kIOReturnSuccess) { fail(41, -12); return false; }
+    if (!s.dmaMem || (!s.dmaPhys && s.dmaMem->prepare() != kIOReturnSuccess)) { fail(41, -12); return false; }
     addr64_t seg_len = 0;
     s.dmaPhys = s.dmaMem->getPhysicalSegment(0, &seg_len);
     uint8_t *virt = static_cast<uint8_t *>(s.dmaMem->getBytesNoCopy());
@@ -429,6 +477,12 @@ bool prepareDma(Session &s) {
     s.smmuBank = static_cast<int>(plan.bank);
     if (plan.error) { s.smmuErr = 1; fail(43, -101); return false; }
     if (smmu_configure_bypass(&io, &plan, FTB_QUP_SMMU_SID)) { s.smmuErr = 2; fail(44, -102); return false; }
+    // After the first time the stream must still be mapped; a new group means that something else took the old one.
+    if (s.spi.use_dma && !plan.reuse) {
+        ++s.smmuRemaps;
+        printf("[fuxi-touch] SMMU stream 0x%x had lost its group, now group %u\n", FTB_QUP_SMMU_SID, plan.slot);
+    }
+    s.smmuErr = 0;
     s.spi.use_dma = 1;
     s.spi.dma.ctx = nullptr;
     s.spi.dma.clean = dmaClean;
@@ -444,7 +498,7 @@ bool prepareDma(Session &s) {
 
 bool openBus(Session &s, unsigned hz) {
     mark(s, 4);
-    s.spi.poll_limit = 400000;
+    s.spi.poll_limit = FTB_SPI_TIMEOUT_POLLS;
     s.spi.poll_only = 2;
     if (s.spi.info.fifo_disabled && !prepareDma(s)) return false;
     int r = geni_spi_init(&s.spi);
@@ -468,6 +522,7 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {
 }
 
 static volatile uint32_t gTouchIrqEvents;
+static uint32_t gDisplayOn;   // set when the display comes on after being off, taken by the touch thread
 static volatile uint32_t *gTouchPin;
 static void touchIrq(void *) {
     if (!(gTouchPin[0xc / 4] & 1)) { native_touch_irq_stats[2] = native_touch_irq_stats[2] + 1; return; }
@@ -500,13 +555,16 @@ static void report(const Session &s) {
            native_touch_rows[0], native_touch_rows[1], native_touch_rows[2], native_touch_rows[3]);
 }
 
+static int recoverChip(Session &s, int level);
+
+// False: the queue could not be read or the chip did not come back from a recovery.
 static bool drain(Session &s) {
     for (unsigned round = 0; round < 8; ++round) {
         unsigned count = 0;
         native_touch_loop_step = 2;
-        if (fts_read_events(&s.chip, s.events, &count)) { fail(11, FTS_ERR_BUS); return false; }
+        if (fts_read_events(&s.chip, s.events, &count)) { ++s.readErrors; fail(11, FTS_ERR_BUS); return false; }
         ++s.reads;
-        if (!count) return true;
+        if (!count) { ++s.emptyReads; return true; }
         s.drained += count;
         native_touch_valid = native_touch_valid + 1;
         native_touch_loop_step = 3;
@@ -551,15 +609,82 @@ static bool drain(Session &s) {
                        native_touch_edge_install[0], native_touch_edge_stats[1], native_touch_edge_stats[2]);
             }
         }
-        if (s.core.reset_needed) {
+        if (const int level = s.core.reset_needed) {
             ++s.rearms;
-            s.core.reset_needed = 0;
-            s.resetRc = fts_reset(&s.chip);
-            s.senseRc = fts_start_sensing(&s.chip);
+            s.core.reset_needed = FTS_RECOVER_NONE;
+            if (recoverChip(s, level)) return false;
         }
         if (!lineLow(s)) return true;
     }
     return true;
+}
+
+// The handlers of ready, watchdog and ESD events (fts.c fts_controller_ready_event_handler, fts_error_event_handler).
+static int recoverChip(Session &s, int level) {
+    printf("[fuxi-touch] chip event: recovery %d, last error %02x\n", level, s.core.last_error[0]);
+    releaseAll(s);
+    if (level >= FTS_RECOVER_POWER && s.powerOwned && !powerCycle(s)) return -1;
+    if (level >= FTS_RECOVER_RESET && (s.resetRc = fts_reset(&s.chip))) { fail(7, s.resetRc); return s.resetRc; }
+    if ((s.senseRc = fts_resume_sensing(&s.chip))) fail(9, s.senseRc);
+    return s.senseRc;
+}
+
+// fts_resume_work: reset, lift every contact, scan mode, 12 ms.
+static bool resumeChip(Session &s) {
+    ++s.resumes;
+    mark(s, 12);
+    s.resetRc = fts_reset(&s.chip);
+    releaseAll(s);
+    s.core.reset_needed = FTS_RECOVER_NONE;
+    if (s.resetRc) { fail(7, s.resetRc); return false; }
+    if ((s.senseRc = fts_resume_sensing(&s.chip))) { fail(9, s.senseRc); return false; }
+    IOSleep(FTS_RESUME_SETTLE_MS);
+    mark(s, 10);
+    return true;
+}
+
+static bool chipUp(Session &s) {
+    mark(s, 7);
+    s.crcStatus = -1;
+    s.resetRc = fts_reset(&s.chip);
+    s.infoRc = s.resetRc ? 99 : fts_read_sys_info(&s.chip);
+    s.idRc = fts_read_chip_id(&s.chip);
+    rows(s);
+    if (s.resetRc) {
+        uint8_t crc = 0;
+        if (!s.idRc && !fts_read_crc(&s.chip, &crc)) s.crcStatus = crc;
+        fail(7, s.resetRc);
+        return false;
+    }
+    if (s.idRc) { fail(8, s.idRc); return false; }
+    native_touch_stage_done = 3;
+    if (native_touch_stage_req < 4) return true;
+    mark(s, 9);
+    s.senseRc = fts_start_sensing(&s.chip);
+    if (s.senseRc) { fail(9, s.senseRc); return false; }
+    native_touch_stage_done = 4;
+    mark(s, 10);
+    return true;
+}
+
+// The whole path from the rails to sensing. A failed try is followed by a power cycle and another try, RETRY_INIT_BOOT times
+// (fts_chip_initialization). Clock votes, pins, the SMMU group and the engine are set up again on every try.
+static bool bringUp(Session &s, unsigned hz, bool cycleFirst) {
+    ++s.bringUps;
+    releaseAll(s);
+    s.core.reset_needed = FTS_RECOVER_NONE;
+    for (unsigned attempt = 0; attempt <= FTS_INIT_RETRIES; ++attempt) {
+        native_touch_error = 0;
+        native_touch_stage_done = 1;
+        s.lastRc = 0;
+        if (s.powerOwned && !(attempt || cycleFirst ? powerCycle(s) : powerOn(s))) { report(s); continue; }
+        if (!enable(s)) { report(s); continue; }
+        native_touch_stage_done = 2;
+        if (native_touch_stage_req < 3) return true;
+        if (openBus(s, hz) && chipUp(s)) { report(s); return true; }
+        report(s);
+    }
+    return false;
 }
 
 static void touchThread(void *, wait_result_t) {
@@ -567,7 +692,8 @@ static void touchThread(void *, wait_result_t) {
     Session *s = static_cast<Session *>(IOMallocType(Session));
     if (!s) { fail(0, -12); return; }
     bzero(static_cast<void *>(s), sizeof *s);
-    s->idRc = s->resetRc = s->senseRc = 99;
+    s->idRc = s->resetRc = s->senseRc = s->infoRc = 99;
+    s->crcStatus = -1;
     unsigned stage = native_touch_stage_req, hz = FTB_SPI_HZ, power = 1, tcs = 2, mapFlags = 0, ttwEnabled = 1;
     PE_parse_boot_argn("tap-to-wake", &ttwEnabled, sizeof ttwEnabled);
     const TtwLockState ttwState = ttwLock();
@@ -576,78 +702,81 @@ static void touchThread(void *, wait_result_t) {
     PE_parse_boot_argn("fuxi-touch-hz", &hz, sizeof hz);
     if (hz < 100000 || hz > FTB_SPI_HZ) hz = FTB_SPI_HZ;
     PE_parse_boot_argn("fuxi-touch-power", &power, sizeof power);
+    s->powerOwned = power != 0;
     PE_parse_boot_argn("fuxi-touch-tcs", &tcs, sizeof tcs);
     s->tcs = tcs < kActiveTcs ? tcs : 2;
     PE_parse_boot_argn("fuxi-touch-map", &mapFlags, sizeof mapFlags);
     s->map = (struct fts_map){ FTB_X_MAX, FTB_Y_MAX, kHidXMax, kHidYMax, mapFlags & 7u };
     fts_touch_init(&s->core, 1, FTB_X_MAX, FTB_Y_MAX);
-    do {
-        if (!snapshot(*s)) break;
-        native_touch_stage_done = 1;
-        if (stage < 2) break;
-        if (!enable(*s, power != 0)) break;
-        native_touch_stage_done = 2;
-        if (stage < 3) break;
-        if (!openBus(*s, hz)) break;
-        s->tx = static_cast<uint8_t *>(IOMalloc(FTS_XFER_MAX));
-        s->rx = static_cast<uint8_t *>(IOMalloc(FTS_XFER_MAX));
-        s->events = static_cast<uint8_t *>(IOMalloc(FTS_FIFO_DEPTH * FTS_EVENT_SIZE));
-        if (!s->tx || !s->rx || !s->events) { fail(6, -12); break; }
-        s->bus = (struct fts_bus){ s, busXfer, busDelay, busReset };
-        s->chip = {};
-        s->chip.bus = &s->bus;
-        s->chip.tx = s->tx;
-        s->chip.rx = s->rx;
-        mark(*s, 7);
-        s->resetRc = fts_reset(&s->chip);
-        s->idRc = fts_read_chip_id(&s->chip);
-        rows(*s);
-        if (s->resetRc) { fail(7, s->resetRc); break; }
-        if (s->idRc) { fail(8, s->idRc); break; }
-        native_touch_stage_done = 3;
-        if (stage < 4) break;
-        mark(*s, 9);
-        s->senseRc = fts_start_sensing(&s->chip);
-        if (s->senseRc) { fail(9, s->senseRc); break; }
-        native_touch_stage_done = 4;
-        mark(*s, 10);
-        unsigned pollOnly = 0;
-        PE_parse_boot_argn("fuxi-touch-poll", &pollOnly, sizeof pollOnly);
-        const bool irqArmed = !pollOnly && armTouchIrq(*s);
-        report(*s);
-        printf("[fuxi-touch] ready: irqArmed=%u dma=%d fifo_dis=%d smmu=%d/%d\n",
-               irqArmed ? 1u : 0u, s->spi.use_dma, s->spi.info.fifo_disabled, s->smmuSlot, s->smmuBank);
-        nanoseconds_to_absolutetime(15000000ull, &s->keepaliveIntervalAbs);
-        uint32_t seen = gTouchIrqEvents;
-        unsigned tick = 0;
-        for (;;) {
-            native_touch_loop_step = 1;
-            if (irqArmed) {
-                const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
-                assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
-                if (gTouchIrqEvents != seen || lineLow(*s)) clear_wait(current_thread(), THREAD_AWAKENED);
-                else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++s->idleWakes;
-                seen = gTouchIrqEvents;
-                if (!lineLow(*s)) {
-                    maybeKeepalive(*s);
-                    if ((++tick & 63) == 0) rows(*s);
-                    continue;
-                }
-            } else {
-                IOSleep(pollOnly ? 8 : 10);
-            }
-            if (!drain(*s)) break;
-            maybeKeepalive(*s);
-            if ((++tick & 15) == 0) rows(*s);
+    s->tx = static_cast<uint8_t *>(IOMalloc(FTS_XFER_MAX));
+    s->rx = static_cast<uint8_t *>(IOMalloc(FTS_XFER_MAX));
+    s->events = static_cast<uint8_t *>(IOMalloc(FTS_FIFO_DEPTH * FTS_EVENT_SIZE));
+    if (!s->tx || !s->rx || !s->events) { fail(6, -12); report(*s); return; }
+    s->bus = (struct fts_bus){ s, busXfer, busDelay, busReset };
+    s->chip.bus = &s->bus;
+    s->chip.tx = s->tx;
+    s->chip.rx = s->rx;
+    if (!snapshot(*s)) { report(*s); return; }
+    native_touch_stage_done = 1;
+    if (stage < 2) { report(*s); return; }
+    bool up = bringUp(*s, hz, false);
+    if (stage < 4) return;
+    unsigned pollOnly = 0;
+    PE_parse_boot_argn("fuxi-touch-poll", &pollOnly, sizeof pollOnly);
+    const bool irqArmed = s->irqArmed = !pollOnly && armTouchIrq(*s);
+    printf("[fuxi-touch] %s: irqArmed=%u dma=%d fifo_dis=%d smmu=%d/%d fw=%04x cfg=%04x\n", up ? "ready" : "down",
+           irqArmed ? 1u : 0u, s->spi.use_dma, s->spi.info.fifo_disabled, s->smmuSlot, s->smmuBank,
+           s->chip.fw_version, s->chip.config_version);
+    nanoseconds_to_absolutetime(15000000ull, &s->keepaliveIntervalAbs);
+    uint32_t seen = gTouchIrqEvents;
+    unsigned tick = 0;
+    for (;;) {
+        native_touch_loop_step = 1;
+        if (__atomic_exchange_n(&gDisplayOn, 0u, __ATOMIC_ACQ_REL)) {
+            up = up ? resumeChip(*s) || bringUp(*s, hz, true) : bringUp(*s, hz, true);
+            continue;
         }
-    } while (0);
-    report(*s);
+        if (!up) {
+            // Every try failed: the next one comes with the next display-on.
+            assert_wait((event_t)&gTouchIrqEvents, THREAD_UNINT);
+            if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) clear_wait(current_thread(), THREAD_AWAKENED);
+            else thread_block(THREAD_CONTINUE_NULL);
+            continue;
+        }
+        if (irqArmed) {
+            const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
+            assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
+            if (gTouchIrqEvents != seen || lineLow(*s) || __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE))
+                clear_wait(current_thread(), THREAD_AWAKENED);
+            else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT) ++s->idleWakes;
+            seen = gTouchIrqEvents;
+            if (!lineLow(*s)) {
+                maybeKeepalive(*s);
+                if ((++tick & 63) == 0) rows(*s);
+                continue;
+            }
+        } else {
+            IOSleep(pollOnly ? 8 : 10);
+        }
+        if (!drain(*s)) {
+            report(*s);
+            up = bringUp(*s, hz, true);
+            continue;
+        }
+        maybeKeepalive(*s);
+        if ((++tick & 15) == 0) rows(*s);
+    }
 }
 
 extern "C" void fuxi_touch_display_power(bool on) {
     const TtwLockState ttwState = ttwLock();
+    const bool wasOff = gTtw.asleep != 0u;
     fuxi_ttw_on_display_power(&gTtw, on ? 1u : 0u, ttwNowNs(), native_touch_contacts);
     ttwUnlock(ttwState);
+    if (on && wasOff) {
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+        thread_wakeup((event_t)&gTouchIrqEvents);
+    }
 }
 
 extern "C" int fuxi_touch_sleep_should_wake(void) {

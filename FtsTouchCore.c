@@ -43,12 +43,14 @@ static int clear_slot(struct fts_touch_core *t, int id) {
     return changed;
 }
 
+static void need(struct fts_touch_core *t, int level) {if (level > t->reset_needed) t->reset_needed = level;}
+
 int fts_touch_apply(struct fts_touch_core *t, const uint8_t ev[FTS_EVENT_SIZE]) {
     if (ev[0] == FTS_EVT_NOEVENT) return 0;
     if (ev[0] == FTS_EVT_CONTROLLER_READY) {
         // Unrequested: the chip reset itself and dropped its scan mode and every contact.
         ++t->readies;
-        t->reset_needed = 1;
+        need(t, FTS_RECOVER_MODE);
         const int changed = t->down != 0;
         fts_touch_release_all(t);
         return changed;
@@ -90,7 +92,7 @@ int fts_touch_apply(struct fts_touch_core *t, const uint8_t ev[FTS_EVENT_SIZE]) 
         ++t->errors;
         t->last_error[0] = ev[1]; t->last_error[1] = ev[2];
         if (ev[1] == FTS_ERROR_WATCHDOG || ev[1] == FTS_ERROR_ESD) {
-            t->reset_needed = 1;
+            need(t, ev[1] == FTS_ERROR_ESD ? FTS_RECOVER_POWER : FTS_RECOVER_RESET);
             const int changed = t->down != 0;
             fts_touch_release_all(t);
             return changed;

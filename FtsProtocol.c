@@ -19,13 +19,18 @@ size_t fts_frame_hw_read(uint8_t *out, uint32_t addr) {
     return 1 + FTS_HW_ADDR_BYTES;
 }
 
-static int xfer(struct fts_chip *c, size_t len) {
-    if (!c || !c->bus || !c->bus->xfer || !c->tx || !c->rx || len > FTS_XFER_MAX) return FTS_ERR_PARAM;
-    return c->bus->xfer(c->bus->ctx, c->tx, c->rx, len) ? FTS_ERR_BUS : FTS_OK;
-}
-
 static void wait_ms(struct fts_chip *c, unsigned ms) {
     if (c->bus->delay_ms) c->bus->delay_ms(c->bus->ctx, ms);
+}
+
+static int xfer(struct fts_chip *c, size_t len) {
+    if (!c || !c->bus || !c->bus->xfer || !c->tx || !c->rx || len > FTS_XFER_MAX) return FTS_ERR_PARAM;
+    for (unsigned attempt = 0; attempt < FTS_XFER_RETRIES; ++attempt) {
+        if (attempt) ++c->xfer_retries;
+        if (!c->bus->xfer(c->bus->ctx, c->tx, c->rx, len)) return FTS_OK;
+        wait_ms(c, FTS_XFER_RETRY_WAIT_MS);
+    }
+    return FTS_ERR_BUS;
 }
 
 // A read is one full-duplex transfer: the command goes out while the first bytes clocked in are ignored, then one
@@ -54,6 +59,47 @@ int fts_read_chip_id(struct fts_chip *c) {
     int r = fts_hw_read(c, FTS_ADDR_CHIP_ID, c->id, 2);
     if (r) return r;
     return c->id[0] == FTS_CHIP_ID0 && c->id[1] == FTS_CHIP_ID1 ? FTS_OK : FTS_ERR_CHIP;
+}
+
+static uint16_t le16(const uint8_t *p) {return (uint16_t)(p[0] | p[1] << 8);}
+
+int fts_read_sys_info(struct fts_chip *c) {
+    uint8_t info[26];
+    if (!c || !c->tx || !c->rx) return FTS_ERR_PARAM;
+    c->tx[0] = FTS_OP_FRAMEBUFFER_R;
+    c->tx[1] = c->tx[2] = 0;
+    const size_t total = 3 + FTS_DUMMY_BYTES + FTS_SYS_INFO_SIZE;
+    for (size_t i = 3; i < total; ++i) c->tx[i] = 0;
+    const int r = xfer(c, total);
+    if (r) return r;
+    for (size_t i = 0; i < sizeof info; ++i) info[i] = c->rx[3 + FTS_DUMMY_BYTES + i];
+    if (info[0] != FTS_SYS_INFO_SIGNATURE || info[1] != FTS_SYS_INFO_ID) return FTS_ERR_CHIP;
+    // Header 4, API version 4, chip 0 and chip 1 version and id 8, then the versions, little-endian.
+    c->fw_version = le16(info + 16);
+    c->svn_revision = le16(info + 18);
+    c->config_version = le16(info + 20);
+    c->config_project = le16(info + 22);
+    return FTS_OK;
+}
+
+int fts_read_crc(struct fts_chip *c, uint8_t *status) {
+    uint8_t v = 0;
+    const int r = fts_hw_read(c, FTS_ADDR_CRC, &v, 1);
+    if (!r) *status = v & FTS_CRC_MASK;
+    return r;
+}
+
+static int spi4_mode_set(struct fts_chip *c) {
+    static const struct {uint32_t addr; uint8_t value;} seq[] = {
+        {FTS_ADDR_GPIO_DIRECTION, FTS_SPI4_GPIO_DIRECTION}, {FTS_ADDR_GPIO_PULLUP, FTS_SPI4_GPIO_PULLUP},
+        {FTS_ADDR_GPIO_CONFIG_REG3, FTS_SPI4_GPIO_CONFIG_REG3}, {FTS_ADDR_GPIO_CONFIG_REG0, FTS_SPI4_GPIO_CONFIG_REG0},
+        {FTS_ADDR_ICR, FTS_ICR_SPI4},
+    };
+    for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; ++i) {
+        const int r = fts_hw_write(c, seq[i].addr, &seq[i].value, 1);
+        if (r) return r;
+    }
+    return FTS_OK;
 }
 
 int fts_read_fifo(struct fts_chip *c, uint8_t *out, unsigned count) {
@@ -109,12 +155,11 @@ int fts_reset(struct fts_chip *c) {
         }
         r = fts_wait_event(c, FTS_EVT_CONTROLLER_READY, FTS_POLL_TIMEOUT_MS);
         if (!r) return FTS_OK;
-        if (r == FTS_ERR_BUS || r == FTS_ERR_PARAM) return r;
+        if (r == FTS_ERR_PARAM) return r;
     }
     c->reset_attempts = FTS_RESET_RETRIES;
     c->spi4_fallback = 1;
-    const uint8_t icr = FTS_ICR_SPI4;
-    int w = fts_hw_write(c, FTS_ADDR_ICR, &icr, 1);
+    int w = spi4_mode_set(c);
     if (w) return w;
     wait_ms(c, 1);
     for (unsigned i = 0; i < FTS_ID_RETRIES; ++i) {

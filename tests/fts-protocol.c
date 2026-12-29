@@ -101,7 +101,7 @@ int main(void) {
 
     // Chip id: one transfer of 5 + 1 + 2 bytes, the dummy byte skipped.
     model_reset();
-    c = (struct fts_chip){&bus, tx, rx, {0}, {0}, 0, 0, 0, 0};
+    c = (struct fts_chip){.bus = &bus, .tx = tx, .rx = rx};
     CHECK(fts_read_chip_id(&c) == FTS_OK && c.id[0] == 0x36 && c.id[1] == 0x40);
     CHECK(m.log_n == 1 && m.log_len[0] == 8);
     m.id[1] = 0x41;
@@ -131,10 +131,10 @@ int main(void) {
     model_reset();
     m.firmware = 0; m.id[0] = m.id[1] = 0;
     CHECK(fts_reset(&c) == FTS_ERR_CHIP);
-    // A bus failure stops at once.
+    // A dead bus: three resets with one read each, then the first write of the fallback; every transfer is tried three times.
     model_reset();
     m.fail_xfer = 1;
-    CHECK(fts_reset(&c) == FTS_ERR_BUS && m.xfers == 1);
+    CHECK(fts_reset(&c) == FTS_ERR_BUS && m.resets == 3 && m.xfers == 4 * FTS_XFER_RETRIES);
 
     // Sensing: A0 00 00, 50 ms, A0 00 01.
     model_reset();

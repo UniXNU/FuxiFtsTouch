@@ -16,6 +16,7 @@ extern "C" {
 #define FTS_OP_HW_REG_R 0xFB        // FTS_CMD_HW_REG_R for SPI (0xFA is the I2C form)
 #define FTS_OP_FIFO_READ 0x87       // FIFO_CMD_READALL and FIFO_CMD_READONE for SPI (0x86 for I2C)
 #define FTS_OP_SCAN_MODE 0xA0       // ftsSoftware.h FTS_CMD_SCAN_MODE: A0 <mode> <settings>
+#define FTS_OP_FRAMEBUFFER_R 0xA7   // FTS_CMD_FRAMEBUFFER_R for SPI, 16-bit address (BITS_16)
 #define FTS_HW_ADDR_BYTES 4         // ADDR_SIZE_HW_REG = BITS_32, sent big-endian
 #define FTS_DUMMY_BYTES 1           // DUMMY_HW_REG / DUMMY_FIFO: the first byte clocked in after the command is discarded
 
@@ -26,6 +27,17 @@ extern "C" {
 #define FTS_SYSTEM_RESET_VALUE 0x81     // soft reset, used only without a reset GPIO
 #define FTS_ADDR_ICR 0x2000002Du        // interface control; SPI4_MASK selects 4-wire SPI
 #define FTS_ICR_SPI4 0x02
+// fts_spi4_mode_set (fts.c): written in this order before the ICR, because a chip without running firmware talks 3-wire SPI.
+#define FTS_ADDR_GPIO_DIRECTION 0x20000032u
+#define FTS_SPI4_GPIO_DIRECTION 0x10
+#define FTS_ADDR_GPIO_PULLUP 0x20000034u
+#define FTS_SPI4_GPIO_PULLUP 0x02
+#define FTS_ADDR_GPIO_CONFIG_REG3 0x2000003Eu
+#define FTS_SPI4_GPIO_CONFIG_REG3 0x07  // SALIXP
+#define FTS_ADDR_GPIO_CONFIG_REG0 0x2000003Du
+#define FTS_SPI4_GPIO_CONFIG_REG0 0x30
+#define FTS_ADDR_CRC 0x20000078u        // ADDR_CRC; CRC_MASK bits set: the flash image fails its CRC and no firmware runs
+#define FTS_CRC_MASK 0x03
 #define FTS_CHIP_ID0 0x36               // DCHIP_ID_0 (SALIXP)
 #define FTS_CHIP_ID1 0x40               // DCHIP_ID_1; the firmware header target of st_fts_m3.ftb is 0x4036
 
@@ -33,6 +45,11 @@ extern "C" {
 #define FTS_SCAN_ACTIVE 0x00
 #define FTS_SCAN_SENSE_OFF 0x00         // settings byte of A0 00 00
 #define FTS_SCAN_SENSE_ON 0x01          // settings byte of A0 00 01 (fts_init_sensing and the resume path)
+
+// ---- System info: the firmware places it at frame buffer address 0 after every reset (readSysInfo) ----
+#define FTS_SYS_INFO_SIZE 208
+#define FTS_SYS_INFO_SIGNATURE 0xA5     // HEADER_SIGNATURE
+#define FTS_SYS_INFO_ID 0x01            // LOAD_SYS_INFO
 
 // ---- FIFO and events ----
 #define FTS_EVENT_SIZE 8
@@ -66,6 +83,8 @@ extern "C" {
 #define FTS_POLL_TIMEOUT_MS 100         // GENERAL_TIMEOUT
 #define FTS_RESET_RETRIES 3             // RETRY_SYSTEM_RESET
 #define FTS_SENSE_OFF_WAIT_MS 50        // WAIT_AFTER_SENSEOFF
+#define FTS_XFER_RETRIES 3              // I2C_RETRY (ftsIO.h): attempts for one transfer, also on SPI
+#define FTS_XFER_RETRY_WAIT_MS 2        // I2C_WAIT_BEFORE_RETRY
 #define FTS_ID_RETRIES 3                // fts_init: chip id read three times, 10 ms apart, after a failed reset
 
 // ---- Buffers ----
@@ -95,7 +114,9 @@ struct fts_chip {
     unsigned polls;                   // FIFO reads spent in the last wait
     unsigned reset_attempts;          // attempts used by the last fts_reset
     unsigned errors_seen;             // error events met while polling
+    unsigned xfer_retries;            // transfers repeated after a bus error
     int spi4_fallback;                // 1: the reset gave no ready event and the ICR fallback ran
+    uint16_t fw_version, svn_revision, config_version, config_project;   // from the system info
 };
 
 static inline unsigned fts_event_class(uint8_t id) {return id >> 4;}
@@ -118,7 +139,12 @@ int fts_read_fifo(struct fts_chip *c, uint8_t *out, unsigned count);
 int fts_read_events(struct fts_chip *c, uint8_t *out, unsigned *count);
 // Polls the FIFO every FTS_POLL_STEP_MS until an event whose first byte is id arrives.
 int fts_wait_event(struct fts_chip *c, uint8_t id, unsigned timeout_ms);
-// fts_system_reset: pulse the reset line (or write the soft reset), then wait for CONTROLLER_READY; up to three attempts.
+// Reads the firmware and configuration versions from the system info (readSysInfo(0)); call it right after a reset.
+int fts_read_sys_info(struct fts_chip *c);
+// The flash CRC status (0: good); read after a reset without a ready event.
+int fts_read_crc(struct fts_chip *c, uint8_t *status);
+// fts_system_reset: pulse the reset line (or write the soft reset), then wait for CONTROLLER_READY; up to three attempts,
+// whether the attempt failed on the bus or by timeout.
 // Without a ready event it falls back as fts_init does: select 4-wire SPI in the ICR and read the chip id, so a chip
 // without firmware is told from a missing one (FTS_ERR_TIMEOUT with id 36 40, FTS_ERR_CHIP without).
 int fts_reset(struct fts_chip *c);

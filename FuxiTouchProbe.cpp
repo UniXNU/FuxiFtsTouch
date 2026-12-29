@@ -49,8 +49,8 @@ volatile uint32_t native_touch_irq_stats[4];
 extern volatile uint32_t native_touch_hid_multi[3];
 extern volatile uint32_t native_touch_edge_install[3];
 extern volatile uint32_t native_touch_edge_stats[4];
-extern IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                                  uint32_t *readback, uint64_t *router);
+extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context);
+extern bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) __attribute__((weak_import));
 }
 
 namespace {
@@ -96,6 +96,15 @@ void dmaCleanInval(void *, void *p, size_t len) { cacheRange(p, len, 1); }
 void dmaInval(void *, void *p, size_t len) { cacheRange(p, len, 2); }
 uint32_t smmuRd(void *ctx, unsigned o) { return rd32(reinterpret_cast<uintptr_t>(ctx), o); }
 void smmuWr(void *ctx, unsigned o, uint32_t v) { wr32(reinterpret_cast<uintptr_t>(ctx), o, v); }
+
+// The GCC vote registers are shared by every QUP, PCIe and GPU user, so each change holds the platform's GCC lock.
+void gccVoteOn(uintptr_t base, uint32_t reg, uint32_t bits) {
+    if (&sm8550_gcc_update32) {
+        (void)sm8550_gcc_update32(reinterpret_cast<volatile uint32_t *>(base + reg), 0, bits);
+        return;
+    }
+    wr32(base, reg, rd32(base, reg) | bits);
+}
 
 uint32_t ioRd(void *ctx, uint32_t reg) { return rd32(reinterpret_cast<uintptr_t>(ctx), reg); }
 void ioWr(void *ctx, uint32_t reg, uint32_t value) { wr32(reinterpret_cast<uintptr_t>(ctx), reg, value); }
@@ -356,10 +365,10 @@ bool powerOn(Session &s) {
 bool enable(Session &s, bool power) {
     mark(s, 2);
     if (power && !powerOn(s)) return false;
-    wr32(s.gccVote.va, FTB_GCC_GPLL0_ENABLE & 0xfffu, rd32(s.gccVote.va, FTB_GCC_GPLL0_ENABLE & 0xfffu) | 1u);
+    gccVoteOn(s.gccVote.va, FTB_GCC_GPLL0_ENABLE & 0xfffu, 1u);
     for (unsigned i = 0; i < 10000 && !(rd32(s.gccLow.va, FTB_GCC_GPLL0_MODE) & (1u << 31)); ++i) IODelay(10);
     s.vals[6] = rd32(s.gccLow.va, FTB_GCC_GPLL0_MODE);
-    wr32(s.gccVote.va, FTB_GCC_VOTE_ENABLE & 0xfffu, rd32(s.gccVote.va, FTB_GCC_VOTE_ENABLE & 0xfffu) | FTB_VOTE_ALL);
+    gccVoteOn(s.gccVote.va, FTB_GCC_VOTE_ENABLE & 0xfffu, FTB_VOTE_ALL);
     auto running = [](uint32_t cbcr) { return !(cbcr & FTB_CBCR_CLK_OFF) || (cbcr & 2u); };
     bool ok = false;
     for (unsigned i = 0; i < 2000 && !ok; ++i) {
@@ -411,6 +420,9 @@ bool prepareDma(Session &s) {
     memset(virt, 0, 2 * kDmaBytes);
     cacheRange(virt, 2 * kDmaBytes, 1);
     if (!mapRegion(FTB_APPS_SMMU_BASE, FTB_APPS_SMMU_SIZE, s.smmu)) { fail(43, -12); return false; }
+    // The stream-match groups are shared by every DMA master: picking a free one and filling it is one critical section.
+    AppsSmmuLock smmuOwner;
+    if (!smmuOwner.ready()) { s.smmuErr = 3; fail(43, -16); return false; }
     struct smmu_io io = { reinterpret_cast<void *>(s.smmu.va), smmuRd, smmuWr };
     struct smmu_plan plan = smmu_plan_bypass(&io, FTB_QUP_SMMU_SID, s.dmaPhys, 2 * kDmaBytes);
     s.smmuSlot = static_cast<int>(plan.slot);
@@ -472,7 +484,7 @@ static bool armTouchIrq(Session &s) {
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    const IOReturn rc = armcpu_spi_attach(32 + FTB_TLMM_SUMMARY_GIC_SPI, false, touchIrq, nullptr, nullptr, nullptr);
+    const IOReturn rc = armcpu_spi_share(32 + FTB_TLMM_SUMMARY_GIC_SPI, touchIrq, nullptr);
     native_touch_irq_stats[3] = static_cast<uint32_t>(rc);
     if (rc) { native_touch_irq_stats[0] = 2; return false; }
     gTouchPin[0x8 / 4] = cfg | 1u;

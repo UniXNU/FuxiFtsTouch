@@ -167,7 +167,8 @@ struct Session {
 constexpr unsigned kBusSuspendMs = 250;
 void busVotes(Session &s, bool on) {
     if (s.busIdle != on || !&fuxi_icc_enable_client) return;
-    for (const char *client : {"spi4-core", "spi4-cfg", "spi4-mem"}) (void)fuxi_icc_enable_client(client, on ? 1 : 0);
+    static const char *const kClients[] = {"spi4-core", "spi4-cfg", "spi4-mem"};
+    for (const char *client : kClients) (void)fuxi_icc_enable_client(client, on ? 1 : 0);
     s.busIdle = !on;
 }
 void busSuspendIfIdle(Session &s) {

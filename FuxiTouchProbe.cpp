@@ -4,6 +4,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
+#include <sys/errno.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -159,6 +160,7 @@ struct Session {
     uint64_t lastPublishAbs, keepaliveIntervalAbs;
     uint8_t ditherPhase;
     bool busIdle;            // the bandwidth votes of the SPI are off
+    bool busKeep;            // a vote failed: they stay as they are
     uint64_t lastXferAbs;
 };
 
@@ -166,9 +168,16 @@ struct Session {
 // casts them before the next.
 constexpr unsigned kBusSuspendMs = 250;
 void busVotes(Session &s, bool on) {
-    if (s.busIdle != on || !&fuxi_icc_enable_client) return;
+    if (s.busIdle != on || s.busKeep || !&fuxi_icc_enable_client) return;
     static const char *const kClients[] = {"spi4-core", "spi4-cfg", "spi4-mem"};
-    for (const char *client : kClients) (void)fuxi_icc_enable_client(client, on ? 1 : 0);
+    // A transfer the resource manager does not answer takes 200 ms: never again in front of a touch.
+    for (const char *client : kClients) {
+        const int error = fuxi_icc_enable_client(client, on ? 1 : 0);
+        if (!error || error == -ENOENT || error == -ENODEV) continue;
+        s.busKeep = true;
+        printf("[fuxi-touch] %s: error %d, the SPI's votes stay as they are\n", client, error);
+        break;
+    }
     s.busIdle = !on;
 }
 void busSuspendIfIdle(Session &s) {

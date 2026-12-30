@@ -51,6 +51,7 @@ extern volatile uint32_t native_touch_hid_multi[3];
 extern volatile uint32_t native_touch_edge_install[3];
 extern volatile uint32_t native_touch_edge_stats[4];
 extern IOReturn armcpu_spi_share(uint32_t intid, void (*handler)(void *), void *context);
+extern int fuxi_icc_enable_client(const char *client, int enable) __attribute__((weak_import));
 extern bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t clear, uint32_t set) __attribute__((weak_import));
 }
 
@@ -157,10 +158,28 @@ struct Session {
     int crcStatus, infoRc, errorStep, errorCode;
     uint64_t lastPublishAbs, keepaliveIntervalAbs;
     uint8_t ditherPhase;
+    bool busIdle;            // the bandwidth votes of the SPI are off
+    uint64_t lastXferAbs;
 };
+
+// spi-msm-geni.c: spi_geni_runtime_suspend takes the votes back SPI_AUTO_SUSPEND_DELAY after the last transfer, spi_geni_runtime_resume
+// casts them before the next.
+constexpr unsigned kBusSuspendMs = 250;
+void busVotes(Session &s, bool on) {
+    if (s.busIdle != on || !&fuxi_icc_enable_client) return;
+    for (const char *client : {"spi4-core", "spi4-cfg", "spi4-mem"}) (void)fuxi_icc_enable_client(client, on ? 1 : 0);
+    s.busIdle = !on;
+}
+void busSuspendIfIdle(Session &s) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - s.lastXferAbs, &ns);
+    if (ns >= kBusSuspendMs * 1000000ull) busVotes(s, false);
+}
 
 int busXfer(void *ctx, const uint8_t *tx, uint8_t *rx, size_t len) {
     Session *s = static_cast<Session *>(ctx);
+    busVotes(*s, true);
+    s->lastXferAbs = mach_absolute_time();
     int rc = geni_spi_transfer(&s->spi, tx, rx, len, 0);
     if (rc && !s->lastRc) {
         s->lastRc = rc;
@@ -854,7 +873,7 @@ static void touchThread(void *, wait_result_t) {
             continue;
         }
         if (irqArmed) {
-            const uint32_t waitMs = native_touch_contacts ? 16u : 500u;
+            const uint32_t waitMs = native_touch_contacts ? 16u : s->busIdle ? 500u : kBusSuspendMs;
             assert_wait_timeout((event_t)&gTouchIrqEvents, THREAD_UNINT, waitMs, kMillisecondScale);
             if (gTouchIrqEvents != seen || lineLow(*s) || __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE))
                 clear_wait(current_thread(), THREAD_AWAKENED);
@@ -862,6 +881,7 @@ static void touchThread(void *, wait_result_t) {
             seen = gTouchIrqEvents;
             if (!lineLow(*s)) {
                 maybeKeepalive(*s);
+                busSuspendIfIdle(*s);
                 if ((++tick & 63) == 0) { rows(*s); statusSync(*s); }
                 continue;
             }
